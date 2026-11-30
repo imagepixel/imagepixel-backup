@@ -18,6 +18,24 @@
                 <TextBlock TextWrapping="Wrap" Text="{Binding Note}" />
             </Border>
 
+            <!-- a vault of Cryptomator whose encrypted files a cloud service keeps: backing up those is cheaper -->
+            <Border Classes="card" IsVisible="{Binding HasVault}">
+                <StackPanel Spacing="10" IsEnabled="{Binding CanEdit}">
+                    <TextBlock Classes="heading" Text="{Binding VaultHeading}" />
+                    <TextBlock Text="{Binding VaultNote}" TextWrapping="Wrap" />
+                    <TextBlock Classes="subtle" Text="{x:Static local:Texts.VaultRestoreHint}" TextWrapping="Wrap"
+                               IsVisible="{Binding !IsVaultFolderCovered}" />
+                    <Button Classes="accent" Content="{x:Static local:Texts.UseVaultFolder}"
+                            Command="{Binding UseVaultFolderCommand}" IsVisible="{Binding CanChooseVaultFolder}" />
+                    <StackPanel Spacing="8" IsVisible="{Binding IsVaultFolderChosen}">
+                        <TextBlock Text="{Binding VaultChosenText}" TextWrapping="Wrap" FontWeight="SemiBold" />
+                        <Button Content="{Binding UseVaultDriveText}" Command="{Binding UseVaultDriveCommand}" />
+                    </StackPanel>
+                    <TextBlock Text="{Binding VaultCoveredText}" TextWrapping="Wrap"
+                               IsVisible="{Binding IsVaultFolderCovered}" />
+                </StackPanel>
+            </Border>
+
             <!-- where the backups of the folder go -->
             <Border Classes="card">
                 <StackPanel Spacing="10" IsEnabled="{Binding CanEdit}">

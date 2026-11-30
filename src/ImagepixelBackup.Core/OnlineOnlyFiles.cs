@@ -21,8 +21,11 @@ public enum CloudFileState
 /// <summary>What the backup needs to know about, and do with, files of cloud storage services.</summary>
 public interface ICloudFileSystem
 {
-    /// <summary>Returns the files below a folder that are only stored online.</summary>
-    IEnumerable<string> FindOnlineOnly(string folder);
+    /// <summary>
+    /// Returns the files below a folder that are only stored online, and calls
+    /// <paramref name="looked"/> for every file and folder it has looked at.
+    /// </summary>
+    IEnumerable<string> FindOnlineOnly(string folder, Action? looked = null);
 
     CloudFileState GetState(string path);
 
@@ -44,36 +47,139 @@ public sealed class OnlineOnlyGuard
 {
     private readonly ICloudFileSystem _fileSystem;
     private readonly HashSet<string> _pending;
-    private int _freed;
+    private readonly HashSet<string> _freed = new(StringComparer.OrdinalIgnoreCase);
 
-    private OnlineOnlyGuard(ICloudFileSystem fileSystem, HashSet<string> onlineOnly)
+    private OnlineOnlyGuard(ICloudFileSystem fileSystem, HashSet<string> onlineOnly, bool isPerFile)
     {
         _fileSystem = fileSystem;
         _pending = onlineOnly;
         Count = onlineOnly.Count;
+        IsPerFile = isPerFile;
     }
 
     /// <summary>How many files were online-only before the backup.</summary>
     public int Count { get; }
 
     /// <summary>How many files have been made online-only again.</summary>
-    public int Freed => _freed;
+    public int Freed
+    {
+        get
+        {
+            lock (_pending)
+            {
+                return _freed.Count;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Whether the files found are the ones the backup reports, so that each is freed up
+    /// once it is saved. Otherwise <see cref="Sweep"/> has to be called from time to time.
+    /// </summary>
+    public bool IsPerFile { get; }
 
     /// <summary>Looks for online-only files below a folder. Returns null if there are none.</summary>
-    public static OnlineOnlyGuard? TryCreate(string folder, ICloudFileSystem fileSystem)
+    public static OnlineOnlyGuard? TryCreate(string folder, ICloudFileSystem fileSystem) =>
+        Create(new OnlineSearch([folder], IsPerFile: true), fileSystem);
+
+    /// <summary>Looks for online-only files where the search says. Returns null if there are none.</summary>
+    public static OnlineOnlyGuard? Create(OnlineSearch search, ICloudFileSystem fileSystem, Action? looked = null)
     {
-        var onlineOnly = new HashSet<string>(fileSystem.FindOnlineOnly(folder), StringComparer.OrdinalIgnoreCase);
-        return onlineOnly.Count == 0 ? null : new OnlineOnlyGuard(fileSystem, onlineOnly);
+        var onlineOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var folder in search.Folders)
+        {
+            onlineOnly.UnionWith(fileSystem.FindOnlineOnly(folder, looked));
+        }
+
+        return onlineOnly.Count == 0 ? null : new OnlineOnlyGuard(fileSystem, onlineOnly, search.IsPerFile);
+    }
+
+    /// <summary>
+    /// Works out the search and looks for online-only files on a thread of its own, and
+    /// gives up when it has not got any further for <paramref name="stallLimit"/>: a drive
+    /// can keep Windows waiting without end, and nothing can stop a thread that waits
+    /// there. That thread is then left behind; <see cref="FolderNotRespondingException"/>
+    /// carries the task that ends with it.
+    /// </summary>
+    public static async Task<OnlineOnlyGuard?> FindAsync(
+        string folder,
+        Func<OnlineSearch> search,
+        ICloudFileSystem fileSystem,
+        TimeSpan stallLimit,
+        CancellationToken cancellationToken = default)
+    {
+        long looked = 0;
+        var done = new TaskCompletionSource<OnlineOnlyGuard?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                done.TrySetResult(Create(search(), fileSystem, () => Interlocked.Increment(ref looked)));
+            }
+            catch (Exception e)
+            {
+                done.TrySetException(e);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Search for online-only files",
+        };
+        thread.Start();
+
+        var interval = TimeSpan.FromMilliseconds(Math.Clamp(stallLimit.TotalMilliseconds / 4, 10, 1000));
+        var seen = -1L;
+        var since = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
+        {
+            var finished = await Task.WhenAny(done.Task, Task.Delay(interval, cancellationToken));
+            if (finished == done.Task)
+            {
+                return await done.Task;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var now = Interlocked.Read(ref looked);
+            if (now != seen)
+            {
+                seen = now;
+                since = System.Diagnostics.Stopwatch.GetTimestamp();
+            }
+            else if (System.Diagnostics.Stopwatch.GetElapsedTime(since) >= stallLimit)
+            {
+                throw new FolderNotRespondingException(folder) { Search = done.Task };
+            }
+        }
     }
 
     /// <summary>Called for every file the backup has finished with.</summary>
     public void FileSaved(string path)
     {
+        if (!IsPerFile)
+        {
+            return;
+        }
+
         lock (_pending)
         {
             if (_pending.Contains(path) && TryFreeUp(path))
             {
                 _pending.Remove(path);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Frees up whatever of the files that were online-only is on the computer now. Files
+    /// stay watched, because the program behind a drive may read a file more than once.
+    /// </summary>
+    public void Sweep()
+    {
+        lock (_pending)
+        {
+            foreach (var path in _pending)
+            {
+                TryFreeUp(path);
             }
         }
     }
@@ -98,7 +204,7 @@ public sealed class OnlineOnlyGuard
             case CloudFileState.Local:
                 if (_fileSystem.FreeUp(path))
                 {
-                    _freed++;
+                    _freed.Add(path);
                     return true;
                 }
 
@@ -123,7 +229,7 @@ public sealed class WindowsCloudFileSystem : ICloudFileSystem
     private const int AttributeUnpinned = 0x00100000;
     private const int AttributeRecallOnDataAccess = 0x00400000;
 
-    public IEnumerable<string> FindOnlineOnly(string folder)
+    public IEnumerable<string> FindOnlineOnly(string folder, Action? looked = null)
     {
         var options = new EnumerationOptions
         {
@@ -136,7 +242,10 @@ public sealed class WindowsCloudFileSystem : ICloudFileSystem
         return new FileSystemEnumerable<string>(folder, (ref FileSystemEntry entry) => entry.ToFullPath(), options)
         {
             ShouldIncludePredicate = (ref FileSystemEntry entry) =>
-                !entry.IsDirectory && ((int)entry.Attributes & AttributeRecallOnDataAccess) != 0,
+            {
+                looked?.Invoke();
+                return !entry.IsDirectory && ((int)entry.Attributes & AttributeRecallOnDataAccess) != 0;
+            },
         };
     }
 

@@ -22,7 +22,17 @@ then on. Your data is encrypted on your computer before it leaves it.
   30 or 90 days if you say so.
 - On Windows, files of a cloud service that are only stored online are downloaded for the
   backup and freed up again once they are saved, so the disk does not fill up. Files set to
-  always stay on the computer are left alone.
+  always stay on the computer are left alone. After the first backup only files that
+  changed are downloaded, so hourly backups of a cloud folder stay cheap.
+- A [Cryptomator](https://cryptomator.org) vault whose encrypted files lie in a cloud
+  folder is recognised when it is added. Backing it up through its drive downloads every
+  file of the vault that is only stored online each time, because Cryptomator reads each
+  file the backup looks at, so the application suggests backing up the folder with the
+  encrypted files instead.
+  If the vault is backed up through its drive all the same, what was downloaded is freed
+  up again every 30 seconds during the backup.
+- A folder whose drive stops answering while the application looks through it is given
+  up after a minute and reported, and the other folders are backed up all the same.
 
 **Getting data back**
 
@@ -71,7 +81,7 @@ once, at its first start, and asks to confirm it. They come with every download.
 
 ## Status
 
-Early development, version 0.2.0. The
+Early development, version 0.2.1. The
 [pre-release](https://github.com/imagepixel/imagepixel-backup/releases) has downloads for
 Windows, macOS and Linux. None of them is signed yet.
 
@@ -174,7 +184,7 @@ tests/run-on-linux.sh
 
 # installs a package on a fresh system and checks that the application starts
 docker run --rm --cap-add IPC_LOCK -v "$PWD:/src" ubuntu:rolling \
-    bash /src/installer/linux/smoke-test.sh /src/artifacts/linux/imagepixel-backup_0.2.0_amd64.deb
+    bash /src/installer/linux/smoke-test.sh /src/artifacts/linux/imagepixel-backup_0.2.1_amd64.deb
 ```
 
 Both packages put the application with the .NET runtime and restic into

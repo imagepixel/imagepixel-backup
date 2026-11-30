@@ -18,7 +18,7 @@ public sealed class OnlineOnlyTests : IDisposable
         /// <summary>Set to act as if the backup reads, and so downloads, every online-only file.</summary>
         public bool DownloadAfterScan { get; set; }
 
-        public IEnumerable<string> FindOnlineOnly(string folder)
+        public IEnumerable<string> FindOnlineOnly(string folder, Action? looked = null)
         {
             var onlineOnly = States.Where(s => s.Value == CloudFileState.OnlineOnly).Select(s => s.Key).ToList();
             if (DownloadAfterScan)
@@ -157,6 +157,102 @@ public sealed class OnlineOnlyTests : IDisposable
         Assert.Equal(CloudFileState.OnlineOnly, cloud.States["never"]);
     }
 
+    [Fact]
+    public void Through_a_drive_like_a_vault_saved_files_are_not_matched_but_swept()
+    {
+        // the files restic reports lie on the drive, the ones found lie in the cloud folder below it
+        var cloud = new FakeCloud { States = { ["a.c9r"] = CloudFileState.OnlineOnly, ["b.c9r"] = CloudFileState.OnlineOnly } };
+        var guard = OnlineOnlyGuard.Create(new OnlineSearch(["Tresor"], IsPerFile: false), cloud)!;
+        Assert.False(guard.IsPerFile);
+
+        cloud.Download("a.c9r");
+        guard.FileSaved("a.c9r");
+        Assert.Empty(cloud.FreedUp);
+
+        guard.Sweep();
+        Assert.Equal(["a.c9r"], cloud.FreedUp);
+
+        // the program behind the drive may read a file again: the next sweep frees it up once more
+        cloud.Download("a.c9r");
+        cloud.Download("b.c9r");
+        guard.Sweep();
+        guard.Finish();
+
+        Assert.Equal(["a.c9r", "a.c9r", "b.c9r"], cloud.FreedUp);
+        Assert.Equal(2, guard.Freed);
+        Assert.All(cloud.States.Values, state => Assert.Equal(CloudFileState.OnlineOnly, state));
+    }
+
+    [Fact]
+    public async Task A_search_that_gets_no_further_is_given_up_and_left_behind()
+    {
+        using var release = new ManualResetEventSlim();
+        var cloud = new StuckCloud(release);
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var error = await Assert.ThrowsAsync<FolderNotRespondingException>(() => OnlineOnlyGuard.FindAsync(
+            "D:\\", () => new OnlineSearch(["D:\\"], IsPerFile: true), cloud, TimeSpan.FromMilliseconds(200)));
+
+        Assert.Equal("D:\\", error.Folder);
+        Assert.InRange(stopwatch.Elapsed, TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(10));
+        Assert.NotNull(error.Search);
+        Assert.False(error.Search!.IsCompleted);
+
+        // once the place answers again, the search that was left behind ends
+        release.Set();
+        await error.Search.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
+    public async Task A_slow_search_that_keeps_going_is_waited_for()
+    {
+        var cloud = new SlowCloud(steps: 12, pause: TimeSpan.FromMilliseconds(40));
+
+        var guard = await OnlineOnlyGuard.FindAsync(
+            "OneDrive", () => new OnlineSearch(["OneDrive"], IsPerFile: true), cloud, TimeSpan.FromMilliseconds(200));
+
+        Assert.NotNull(guard);
+        Assert.Equal(1, guard!.Count);
+    }
+
+    /// <summary>A place that keeps Windows waiting until the test lets it go.</summary>
+    private sealed class StuckCloud(ManualResetEventSlim release) : ICloudFileSystem
+    {
+        private int _calls;
+
+        public int Calls => _calls;
+
+        public IEnumerable<string> FindOnlineOnly(string folder, Action? looked = null)
+        {
+            Interlocked.Increment(ref _calls);
+            release.Wait();
+            return [];
+        }
+
+        public CloudFileState GetState(string path) => CloudFileState.NotFound;
+
+        public bool FreeUp(string path) => false;
+    }
+
+    /// <summary>A large cloud folder: the look through it takes longer than the limit, but goes on.</summary>
+    private sealed class SlowCloud(int steps, TimeSpan pause) : ICloudFileSystem
+    {
+        public IEnumerable<string> FindOnlineOnly(string folder, Action? looked = null)
+        {
+            for (var i = 0; i < steps; i++)
+            {
+                Thread.Sleep(pause);
+                looked?.Invoke();
+            }
+
+            return ["Urlaub.jpg"];
+        }
+
+        public CloudFileState GetState(string path) => CloudFileState.OnlineOnly;
+
+        public bool FreeUp(string path) => true;
+    }
+
     [SkippableTheory]
     [InlineData("/Dokumente/Brief.txt", @"C:\Users\anna", @"C:\Users\anna\Dokumente\Brief.txt")]
     [InlineData("/Meine Ablage/a/b.txt", @"G:\", @"G:\Meine Ablage\a\b.txt")]
@@ -196,7 +292,8 @@ public sealed class OnlineOnlyTests : IDisposable
         // the fake treats one file as online-only; restic reading it "downloads" it
         var cloud = new FakeCloud { States = { [online] = CloudFileState.OnlineOnly, [local] = CloudFileState.Pinned } };
         var store = new ConfigStore(Path.Combine(_root, "settings"));
-        var manager = new BackupManager(store, new MemorySecretStore(), restic!, cloud);
+        var manager = new BackupManager(
+            store, new MemorySecretStore(), restic!, cloud, onlineSources: new OnlineSources { SyncRoots = () => [source] });
         await manager.ConnectAsync(
             new StorageSettings { Kind = StorageKind.LocalFolder, LocalPath = Path.Combine(_root, "repo") },
             "test-password", null, createIfMissing: true);
@@ -217,6 +314,47 @@ public sealed class OnlineOnlyTests : IDisposable
         Assert.Equal(2, second.FilesUnmodified);
         Assert.Equal(0, second.FilesFreedUp);
         Assert.Single(cloud.FreedUp);
+    }
+
+    [SkippableFact]
+    public async Task A_folder_that_does_not_answer_does_not_hold_up_the_others()
+    {
+        var restic = ResticClient.FindRestic();
+        Skip.If(restic is null, "restic has not been built");
+
+        var stuck = Path.Combine(_root, "Tresor");
+        var fine = Path.Combine(_root, "Dokumente");
+        Directory.CreateDirectory(stuck);
+        Directory.CreateDirectory(fine);
+        File.WriteAllText(Path.Combine(fine, "Brief.txt"), "Hallo");
+
+        using var release = new ManualResetEventSlim();
+        var cloud = new StuckCloud(release);
+        var manager = new BackupManager(
+            new ConfigStore(Path.Combine(_root, "settings")), new MemorySecretStore(), restic!, cloud,
+            onlineSources: new OnlineSources { SyncRoots = () => [stuck] })
+        {
+            OnlineSearchStallLimit = TimeSpan.FromMilliseconds(200),
+        };
+        await manager.ConnectAsync(
+            new StorageSettings { Kind = StorageKind.LocalFolder, LocalPath = Path.Combine(_root, "repo") },
+            "test-password", null, createIfMissing: true);
+        var stuckFolder = manager.AddFolder(stuck);
+        var fineFolder = manager.AddFolder(fine);
+
+        await Assert.ThrowsAsync<FolderNotRespondingException>(() => manager.BackupAsync(stuckFolder));
+        Assert.NotNull(stuckFolder.LastError);
+
+        // the next turn of the same folder does not wait for the place a second time
+        await Assert.ThrowsAsync<FolderNotRespondingException>(() => manager.BackupAsync(stuckFolder));
+        Assert.Equal(1, cloud.Calls);
+
+        // and the other folders are backed up meanwhile
+        var summary = await manager.BackupAsync(fineFolder);
+        Assert.Equal(1, summary.TotalFiles);
+        Assert.Null(fineFolder.LastError);
+
+        release.Set();
     }
 
     public void Dispose()

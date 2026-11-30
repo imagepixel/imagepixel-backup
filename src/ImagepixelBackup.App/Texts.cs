@@ -216,6 +216,11 @@ public static class Texts
         + "oder sein Schlüssel ausgetauscht; frag dann deinen Administrator. Hast du einen neuen Einrichtungscode oder neue Zugangsdaten bekommen, "
         + "gib sie hier ein. Deine Ordner und ihre Einstellungen bleiben dabei erhalten.";
 
+    /// <summary>What a folder says when the drive it lies on does not answer.</summary>
+    public const string NotResponding =
+        "Das Laufwerk antwortet nicht: Windows wartet seit über einer Minute darauf. Die anderen Ordner werden weiter gesichert. "
+        + "Trenne das Laufwerk und verbinde es neu. Hilft das nicht, starte den Rechner neu.";
+
     /// <summary>Whether the error of a backup means that the storage turns down the access data.</summary>
     public static bool IsAccessProblem(string? error) =>
         error is not null
@@ -406,6 +411,29 @@ public static class Texts
     /// <summary>What the overview says once a folder was added.</summary>
     public static string FolderAdded(string folder, string place) => $"„{folder}“ wird ab jetzt {place} gesichert.";
 
+    public const string VaultHeading = "Tresor von Cryptomator erkannt";
+
+    /// <summary>What the page of a new folder says when the folder lies in a vault whose encrypted files a cloud service keeps.</summary>
+    public static string VaultNote(string openAt, string storageFolder) =>
+        $"„{openAt}“ ist ein Tresor von Cryptomator. Seine verschlüsselten Dateien liegen im Ordner „{storageFolder}“, den ein Cloud-Dienst abgleicht. "
+        + "Liegen sie dort nur online, lädt jede Sicherung über das Laufwerk alle aus dem Internet, auch wenn sich nichts geändert hat. "
+        + "Sicherst du den Ordner mit den verschlüsselten Dateien, lädt eine Sicherung nur, was sich geändert hat.";
+
+    public const string VaultRestoreHint =
+        "Die Sicherung enthält dann die verschlüsselten Dateien. Zum Wiederherstellen holst du den Ordner zurück und öffnest ihn mit Cryptomator und deinem Tresor-Passwort.";
+
+    public const string UseVaultFolder = "Ordner mit den verschlüsselten Dateien sichern (empfohlen)";
+
+    /// <summary>What the page says once the folder with the encrypted files was chosen instead.</summary>
+    public static string VaultFolderChosen(string storageFolder) => $"Gesichert wird der Ordner „{storageFolder}“ mit den verschlüsselten Dateien.";
+
+    /// <summary>The button that goes back to backing up through the vault.</summary>
+    public static string UseVaultDrive(string openAt) => $"Doch „{openAt}“ sichern";
+
+    /// <summary>What the page says when the encrypted files are backed up already, by themselves or as part of another folder.</summary>
+    public static string VaultFolderCovered(string folder) =>
+        $"Die verschlüsselten Dateien werden schon mit „{folder}“ gesichert. Über das Laufwerk zusätzlich gesichert, würden sie bei jeder Sicherung ganz heruntergeladen.";
+
     /// <summary>The question about what becomes of the backups at the destination a folder leaves.</summary>
     public static string OldBackupsQuestion(string folder, string oldPlace) =>
         $"Was soll mit den bisherigen Sicherungen von „{folder}“ {oldPlace} passieren?";
@@ -495,6 +523,11 @@ public static class Texts
         if (error is DriveLetterInUseException drive)
         {
             return $"Der Laufwerksbuchstabe {drive.Letter} ist inzwischen belegt. Bitte wähle einen anderen.";
+        }
+
+        if (error is FolderNotRespondingException)
+        {
+            return NotResponding;
         }
 
         if (error is ResticException { ExitCode: ResticException.ExitWrongPassword })

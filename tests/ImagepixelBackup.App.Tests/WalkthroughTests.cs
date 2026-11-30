@@ -1330,6 +1330,95 @@ public sealed class WalkthroughTests : IDisposable
         await main.ShutdownAsync();
     }
 
+    /// <summary>A cloud service that has nothing only online, for pages that only ask where files come from.</summary>
+    private sealed class NoOnlineFiles : ICloudFileSystem
+    {
+        public IEnumerable<string> FindOnlineOnly(string folder, Action? looked = null) => [];
+
+        public CloudFileState GetState(string path) => CloudFileState.Local;
+
+        public bool FreeUp(string path) => false;
+    }
+
+    [AvaloniaFact]
+    public async Task A_vault_whose_files_lie_in_a_cloud_folder_suggests_backing_up_those()
+    {
+        var restic = ResticClient.FindRestic();
+        Assert.SkipWhen(restic is null, "restic has not been built");
+
+        // the vault shows its files at one place and keeps them encrypted in a cloud folder
+        var cloud = Path.Combine(_root, "OneDrive");
+        var storage = Path.Combine(cloud, "Daten", "Tresor");
+        var drive = Path.Combine(_root, "Tresor offen");
+        Directory.CreateDirectory(Path.Combine(storage, "d", "AB"));
+        File.WriteAllText(Path.Combine(storage, "d", "AB", "x7Kq2.c9r"), "verschlüsselt");
+        Directory.CreateDirectory(drive);
+        File.WriteAllText(Path.Combine(drive, "Steuer.pdf"), "lesbar");
+        var sources = new OnlineSources
+        {
+            SyncRoots = () => [cloud],
+            VaultContaining = folder => FolderRules.Contains(drive, folder) ? new OpenVault(drive, storage) : null,
+        };
+        var manager = new BackupManager(
+            new ConfigStore(DataFolder), new MemorySecretStore(), restic!, new NoOnlineFiles(), onlineSources: sources);
+        manager.AcceptTerms(Texts.TermsVersion);
+        await manager.ConnectAsync(
+            new StorageSettings { Kind = StorageKind.LocalFolder, LocalPath = StorageFolder }, Password, null, createIfMissing: true);
+
+        var main = new MainViewModel(manager, []);
+        main.LoadStorageStatus = () => Task.FromResult<StorageStatus?>(null);
+        var window = new MainWindow { DataContext = main };
+        main.PickFolder = _ => Task.FromResult<string?>(drive);
+        window.Show();
+        var dashboard = Assert.IsType<DashboardViewModel>(main.CurrentPage);
+
+        // the page says what backing up through the vault costs and offers the encrypted files instead
+        await dashboard.AddFolderCommand.ExecuteAsync(null);
+        var page = Assert.IsType<DestinationViewModel>(main.CurrentPage);
+        await page.VaultCheck;
+        Assert.True(page.HasVault);
+        Assert.True(page.CanChooseVaultFolder);
+        Assert.False(page.IsVaultFolderChosen);
+        Assert.Contains("lädt jede Sicherung über das Laufwerk alle aus dem Internet", page.VaultNote);
+        Assert.Contains(storage, page.VaultNote);
+        Assert.Equal("Ziel für „Tresor offen“", page.Title);
+        await page.Search;
+        Capture(window, "21-tresor-erkannt");
+
+        page.UseVaultFolderCommand.Execute(null);
+        Assert.True(page.IsVaultFolderChosen);
+        Assert.False(page.CanChooseVaultFolder);
+        Assert.Equal(storage, page.Path);
+        Assert.Equal("Ziel für „Tresor“", page.Title);
+        Capture(window, "22-tresor-ordner-gewaehlt");
+
+        // the vault itself can still be chosen, and the choice taken back again
+        page.UseVaultDriveCommand.Execute(null);
+        Assert.Equal(drive, page.Path);
+        page.UseVaultFolderCommand.Execute(null);
+
+        await page.SaveCommand.ExecuteAsync(null);
+        Assert.Null(page.ErrorMessage);
+        var item = Assert.Single(dashboard.Folders);
+        Assert.Equal(storage, item.Folder.Path);
+        await WaitUntilAsync(() => item.Folder.LastSuccess is not null || item.HasProblem);
+        Assert.False(item.HasProblem, item.StatusText);
+
+        // picking the vault again: its encrypted files are backed up already, so nothing is offered
+        await dashboard.AddFolderCommand.ExecuteAsync(null);
+        page = Assert.IsType<DestinationViewModel>(main.CurrentPage);
+        await page.VaultCheck;
+        Assert.True(page.HasVault);
+        Assert.True(page.IsVaultFolderCovered);
+        Assert.False(page.CanChooseVaultFolder);
+        Assert.Contains("schon mit „Tresor“ gesichert", page.VaultCoveredText);
+        page.CancelCommand.Execute(null);
+        Assert.Single(dashboard.Folders);
+
+        window.Close();
+        await main.ShutdownAsync();
+    }
+
     [AvaloniaFact]
     public async Task Closing_the_window_or_quitting_during_a_backup_asks_first()
     {

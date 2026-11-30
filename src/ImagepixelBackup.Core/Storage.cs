@@ -325,9 +325,31 @@ public static class FolderRules
         return current;
     }
 
-    // "C:\Daten" must not match "C:\Daten alt", so both paths end with a separator
-    private static string WithSeparator(string path) =>
-        Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)) + Path.DirectorySeparatorChar;
+    /// <summary>Whether <paramref name="inner"/> is the folder <paramref name="outer"/> or lies inside it.</summary>
+    public static bool Contains(string outer, string inner)
+    {
+        if (string.IsNullOrWhiteSpace(outer) || string.IsNullOrWhiteSpace(inner))
+        {
+            return false;
+        }
+
+        try
+        {
+            return WithSeparator(inner).StartsWith(WithSeparator(outer), PathComparison);
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    // "C:\Daten" must not match "C:\Daten alt", so both paths end with a separator.
+    // The root of a drive keeps the one it has: "D:\" must not become "D:\\".
+    private static string WithSeparator(string path)
+    {
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        return Path.EndsInDirectorySeparator(full) ? full : full + Path.DirectorySeparatorChar;
+    }
 }
 
 /// <summary>The backup cannot be opened under a drive letter because something else uses that letter.</summary>
@@ -342,6 +364,19 @@ public sealed class DestinationPasswordException(string destination)
     : InvalidOperationException($"The backup at the destination \"{destination}\" has another password.")
 {
     public string Destination { get; } = destination;
+}
+
+/// <summary>
+/// The place a folder lies on does not answer: Windows has been waiting for it while the
+/// folder was looked through before its backup. The other folders are backed up all the same.
+/// </summary>
+public sealed class FolderNotRespondingException(string folder)
+    : InvalidOperationException($"The folder {folder} does not respond.")
+{
+    public string Folder { get; } = folder;
+
+    /// <summary>The look through the folder that was left behind. It ends when the place answers again, if ever.</summary>
+    public Task? Search { get; init; }
 }
 
 /// <summary>A folder cannot be backed up because the backup is stored inside or around it.</summary>

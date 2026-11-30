@@ -20,12 +20,19 @@ public partial class DestinationViewModel : ViewModelBase
 {
     private static readonly int[] Days = [7, 30, 90];
 
+    // how long the page waits for the drive of a new folder to say whether it is a vault
+    private static readonly TimeSpan VaultCheckLimit = TimeSpan.FromSeconds(10);
+
     private readonly MainViewModel _main;
     private readonly BackupManager _manager;
     private readonly FolderItemViewModel? _folder;
-    private readonly string _path;
-    private readonly string _name;
+    private readonly string _chosenPath;
+    private readonly string _chosenName;
     private readonly string _current;
+    private string _path;
+    private string _name;
+    private OpenVault? _vault;
+    private string? _vaultCoveredBy;
 
     /// <summary>The page for a folder that is backed up already.</summary>
     public DestinationViewModel(MainViewModel main, BackupManager manager, FolderItemViewModel folder)
@@ -45,12 +52,13 @@ public partial class DestinationViewModel : ViewModelBase
         _main = main;
         _manager = manager;
         _folder = folder;
-        _path = path;
-        _name = name;
+        _path = _chosenPath = path;
+        _name = _chosenName = name;
         _current = current;
         Destination = _current;
         FoundBackups.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HasFoundBackups));
         Search = LookForDestinationsAsync();
+        VaultCheck = folder is null ? LookForVaultAsync() : Task.CompletedTask;
     }
 
     /// <summary>Whether the folder is about to be added: then nothing has been saved yet, and nothing is asked about old backups.</summary>
@@ -92,6 +100,91 @@ public partial class DestinationViewModel : ViewModelBase
 
     /// <summary>The look into the storage that is under way, for tests to wait for.</summary>
     public Task Search { get; }
+
+    /// <summary>The look whether a new folder lies in a vault of Cryptomator, for tests to wait for.</summary>
+    public Task VaultCheck { get; }
+
+    /// <summary>Whether the new folder lies in a vault whose encrypted files a cloud service keeps.</summary>
+    public bool HasVault => _vault is not null;
+
+    public string VaultHeading => Texts.VaultHeading;
+
+    public string VaultNote => _vault is { } vault ? Texts.VaultNote(_chosenPath, vault.StorageFolder) : "";
+
+    /// <summary>Whether the folder with the encrypted files is backed up instead of the folder that was picked.</summary>
+    public bool IsVaultFolderChosen => _vault is not null && !string.Equals(_path, _chosenPath, StringComparison.Ordinal);
+
+    public bool CanChooseVaultFolder => HasVault && !IsVaultFolderChosen && _vaultCoveredBy is null;
+
+    public string VaultChosenText => _vault is { } vault ? Texts.VaultFolderChosen(vault.StorageFolder) : "";
+
+    public string UseVaultDriveText => Texts.UseVaultDrive(_chosenPath);
+
+    public bool IsVaultFolderCovered => _vaultCoveredBy is not null;
+
+    public string VaultCoveredText => _vaultCoveredBy is { } folder ? Texts.VaultFolderCovered(folder) : "";
+
+    private async Task LookForVaultAsync()
+    {
+        OpenVault? vault;
+        try
+        {
+            // asks the drive of the folder for its name, which a drive that hangs may never answer
+            vault = await Task.Run(() => _manager.CloudVaultOf(_chosenPath)).WaitAsync(VaultCheckLimit);
+        }
+        catch (Exception)
+        {
+            // a help only: the folder can be backed up as it was picked
+            return;
+        }
+
+        if (vault is null)
+        {
+            return;
+        }
+
+        _vault = vault;
+        _vaultCoveredBy = _manager.Config.Folders
+            .Where(folder => FolderRules.Contains(folder.Path, vault.StorageFolder))
+            .Select(folder => FolderItemViewModel.DisplayName(folder.Path, _main.CloudFolders))
+            .FirstOrDefault();
+        OnVaultChanged();
+    }
+
+    /// <summary>Backs up the folder with the encrypted files of the vault instead of the vault itself.</summary>
+    [RelayCommand]
+    private void UseVaultFolder()
+    {
+        if (_vault is { } vault && CanChooseVaultFolder)
+        {
+            _path = vault.StorageFolder;
+            _name = FolderItemViewModel.DisplayName(vault.StorageFolder, _main.CloudFolders);
+            ErrorMessage = null;
+            OnVaultChanged();
+        }
+    }
+
+    /// <summary>Goes back to backing up the folder that was picked.</summary>
+    [RelayCommand]
+    private void UseVaultDrive()
+    {
+        _path = _chosenPath;
+        _name = _chosenName;
+        ErrorMessage = null;
+        OnVaultChanged();
+    }
+
+    private void OnVaultChanged()
+    {
+        foreach (var name in new[]
+        {
+            nameof(HasVault), nameof(VaultNote), nameof(IsVaultFolderChosen), nameof(CanChooseVaultFolder),
+            nameof(VaultChosenText), nameof(IsVaultFolderCovered), nameof(VaultCoveredText), nameof(Title), nameof(Path),
+        })
+        {
+            OnPropertyChanged(name);
+        }
+    }
 
     // The question has no answer until the customer gives one: deleting is never chosen for them.
     [ObservableProperty]

@@ -13,7 +13,8 @@ public sealed class BackupManager(
     ICloudFileSystem? cloudFiles = null,
     StorageStatusService? storageStatus = null,
     BackupFinder? finder = null,
-    HttpClient? http = null)
+    HttpClient? http = null,
+    OnlineSources? onlineSources = null)
 {
     // what the application asks the storage itself, besides what restic does
     private static readonly HttpClient SharedHttp = new();
@@ -27,8 +28,22 @@ public sealed class BackupManager(
 
     private readonly BackupFinder _finder = finder ?? new BackupFinder(http ?? SharedHttp);
 
+    private readonly OnlineSources _onlineSources = onlineSources ?? OnlineSources.ForThisComputer();
+
     private readonly Lock _saveLock = new();
     private readonly SemaphoreSlim _backupGate = new(1, 1);
+
+    // looks through folders that did not answer and were left behind, by folder
+    private readonly Dictionary<string, Task> _stalledSearches = new(FolderRules.PathComparer);
+
+    /// <summary>
+    /// How long the look for online-only files may go without getting any further before
+    /// the backup of the folder is given up, so that the other folders get their turn.
+    /// </summary>
+    internal TimeSpan OnlineSearchStallLimit { get; set; } = TimeSpan.FromMinutes(1);
+
+    /// <summary>How often a drive whose files cannot be told apart is freed up during its backup.</summary>
+    internal TimeSpan SweepInterval { get; set; } = TimeSpan.FromSeconds(30);
 
     public AppConfig Config { get; } = store.Load();
 
@@ -539,16 +554,23 @@ public sealed class BackupManager(
             folder.LastAttempt = DateTimeOffset.Now;
             Save();
 
-            // Files of a cloud service that are only stored online are downloaded when
-            // restic reads them. The guard frees each of them up again once it is saved,
-            // so that the backup of a large cloud folder does not fill the disk.
-            var guard = FindOnlineOnlyFiles(folder.Path);
-
+            OnlineOnlyGuard? guard = null;
+            using var sweeping = new CancellationTokenSource();
+            Task? sweeper = null;
             try
             {
+                // Files of a cloud service that are only stored online are downloaded when
+                // restic reads them. The guard frees each of them up again once it is saved,
+                // so that the backup of a large cloud folder does not fill the disk.
+                guard = await FindOnlineOnlyFilesAsync(folder.Path, cancellationToken);
+                if (guard is { IsPerFile: false })
+                {
+                    sweeper = SweepAsync(guard, sweeping.Token);
+                }
+
                 var client = CreateClient(DestinationOf(folder));
                 Task<BackupSummary> Run() => client.BackupAsync(
-                    folder.Path, progress, cancellationToken, guard is null ? null : guard.FileSaved,
+                    folder.Path, progress, cancellationToken, guard is { IsPerFile: true } ? guard.FileSaved : null,
                     folder.Exclusions.ToResticArguments());
 
                 BackupSummary summary;
@@ -565,6 +587,7 @@ public sealed class BackupManager(
                     summary = await Run();
                 }
 
+                await StopSweepingAsync(sweeping, sweeper);
                 guard?.Finish();
                 summary.FilesFreedUp = guard?.Freed ?? 0;
 
@@ -581,6 +604,7 @@ public sealed class BackupManager(
             finally
             {
                 // also after a failed or cancelled backup: what was downloaded is freed up
+                await StopSweepingAsync(sweeping, sweeper);
                 guard?.Finish();
                 Save();
             }
@@ -763,22 +787,83 @@ public sealed class BackupManager(
         return storage.WithFolder(destination ?? storage.Folder).RepositoryUrl;
     }
 
-    private OnlineOnlyGuard? FindOnlineOnlyFiles(string folder)
+    /// <summary>
+    /// The vault of Cryptomator a folder lies in, when its encrypted files lie in a cloud
+    /// folder: backing up that folder instead keeps every backup from downloading them all.
+    /// Asks the drive the folder is on, so it is best not called on the thread of the window.
+    /// </summary>
+    public OpenVault? CloudVaultOf(string folder) => _cloudFiles is null ? null : _onlineSources.CloudVault(folder);
+
+    private async Task<OnlineOnlyGuard?> FindOnlineOnlyFilesAsync(string folder, CancellationToken cancellationToken)
     {
         if (_cloudFiles is null)
         {
             return null;
         }
 
+        // A look that was left behind still waits for the place: it would only wait as well.
+        lock (_stalledSearches)
+        {
+            if (_stalledSearches.TryGetValue(folder, out var stalled))
+            {
+                if (!stalled.IsCompleted)
+                {
+                    throw new FolderNotRespondingException(folder) { Search = stalled };
+                }
+
+                _stalledSearches.Remove(folder);
+            }
+        }
+
         try
         {
-            return OnlineOnlyGuard.TryCreate(folder, _cloudFiles);
+            return await OnlineOnlyGuard.FindAsync(
+                folder, () => _onlineSources.For(folder), _cloudFiles, OnlineSearchStallLimit, cancellationToken);
+        }
+        catch (FolderNotRespondingException e) when (e.Search is { } search)
+        {
+            lock (_stalledSearches)
+            {
+                _stalledSearches[folder] = search;
+            }
+
+            // the search ends unobserved, if it ever ends
+            _ = search.ContinueWith(task => _ = task.Exception, TaskScheduler.Default);
+            throw;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             // the backup itself reports a folder that cannot be read
             return null;
         }
+    }
+
+    // Frees up from time to time what restic had downloaded through a drive like a vault.
+    private async Task SweepAsync(OnlineOnlyGuard guard, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(SweepInterval, cancellationToken);
+                await Task.Run(guard.Sweep, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // the backup has ended
+        }
+    }
+
+    private static async Task StopSweepingAsync(CancellationTokenSource sweeping, Task? sweeper)
+    {
+        if (sweeper is null)
+        {
+            return;
+        }
+
+        await sweeping.CancelAsync();
+        await sweeper;
     }
 
     // a destination of null is the one the storage was set up with
