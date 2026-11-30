@@ -41,6 +41,52 @@ public sealed class ResticClientTests : IDisposable
     }
 
     [SkippableFact]
+    public async Task Deleting_snapshots_gets_past_the_lock_of_a_restic_that_was_ended_by_force()
+    {
+        Skip.If(_restic is null, "restic has not been built");
+        var client = Client();
+        await client.InitAsync();
+        var first = await client.BackupAsync(SourceFolder);
+        await client.BackupAsync(SourceFolder);
+
+        // a backup that waits for input holds its lock until it is ended by force, as the setup program may do
+        var start = new System.Diagnostics.ProcessStartInfo(_restic!)
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        foreach (var argument in new[] { "backup", "--stdin", "--stdin-filename", "wartet.txt" })
+        {
+            start.ArgumentList.Add(argument);
+        }
+
+        start.Environment["RESTIC_REPOSITORY"] = Path.Combine(_root, "repo");
+        start.Environment["RESTIC_PASSWORD"] = "test-password";
+        using (var held = System.Diagnostics.Process.Start(start)!)
+        {
+            var locks = Path.Combine(_root, "repo", "locks");
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (!(Directory.Exists(locks) && Directory.EnumerateFiles(locks).Any()) && waited.Elapsed < TimeSpan.FromSeconds(30))
+            {
+                await Task.Delay(100);
+            }
+
+            Assert.NotEmpty(Directory.EnumerateFiles(locks));
+            held.Kill(entireProcessTree: true);
+            await held.WaitForExitAsync();
+        }
+
+        Assert.NotEmpty(Directory.EnumerateFiles(Path.Combine(_root, "repo", "locks")));
+
+        await client.ForgetAsync([first.SnapshotId]);
+
+        Assert.Single(await client.GetSnapshotsAsync());
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(_root, "repo", "locks")));
+    }
+
+    [SkippableFact]
     public async Task Backup_stores_the_folder_under_its_own_name_and_restore_brings_it_back()
     {
         Skip.If(_restic is null, "restic has not been built");

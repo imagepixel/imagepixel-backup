@@ -85,12 +85,37 @@ public sealed class ResticClient(string resticPath, RepositoryAccess access)
         // a command line of Windows holds about 32,000 characters, an ID takes 65 of them
         foreach (var batch in snapshotIds.Chunk(200))
         {
-            var forget = await RunAsync(["forget", .. batch], null, null, cancellationToken);
-            forget.ThrowIfFailed();
+            await RunPastStaleLocksAsync(["forget", .. batch], cancellationToken);
         }
 
-        var prune = await RunAsync(["prune"], null, null, cancellationToken);
-        prune.ThrowIfFailed();
+        await RunPastStaleLocksAsync(["prune"], cancellationToken);
+    }
+
+    /// <summary>
+    /// Removes the locks nobody holds any more. restic takes a lock as stale once it has
+    /// not been renewed for half an hour, which a running restic does every five minutes;
+    /// a lock that is in use stays. A restic that was ended by force, by the setup program
+    /// or by Windows, leaves its lock behind, and forget and prune refuse to run as long as
+    /// any lock is there, stale or not.
+    /// </summary>
+    public async Task RemoveStaleLocksAsync(CancellationToken cancellationToken = default)
+    {
+        var result = await RunAsync(["unlock"], null, null, cancellationToken);
+        result.ThrowIfFailed();
+    }
+
+    // Runs a command that needs the repository to itself. When a lock is in the way, the
+    // stale ones are removed and the command is tried once more; a lock in use still stops it.
+    private async Task RunPastStaleLocksAsync(string[] arguments, CancellationToken cancellationToken)
+    {
+        var result = await RunAsync(arguments, null, null, cancellationToken);
+        if (result.ExitCode == ResticException.ExitRepositoryLocked)
+        {
+            await RemoveStaleLocksAsync(cancellationToken);
+            result = await RunAsync(arguments, null, null, cancellationToken);
+        }
+
+        result.ThrowIfFailed();
     }
 
     /// <summary>

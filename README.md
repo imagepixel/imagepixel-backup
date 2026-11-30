@@ -19,7 +19,8 @@ then on. Your data is encrypted on your computer before it leaves it.
 - Give each folder its own [destination](docs/storage-folders.md) inside the storage, so
   that several computers share one storage without their backups getting mixed up, and
   change it later. The backups at the previous destination are kept, or deleted after 7,
-  30 or 90 days if you say so.
+  30 or 90 days if you say so. A lock that a restic ended by force left behind does not
+  keep the deletion from running: locks nobody holds any more are removed first.
 - On Windows, files of a cloud service that are only stored online are downloaded for the
   backup and freed up again once they are saved, so the disk does not fill up. Files set to
   always stay on the computer are left alone. After the first backup only files that
@@ -81,7 +82,7 @@ once, at its first start, and asks to confirm it. They come with every download.
 
 ## Status
 
-Early development, version 0.2.1. The
+Early development, version 0.2.2. The
 [pre-release](https://github.com/imagepixel/imagepixel-backup/releases) has downloads for
 Windows, macOS and Linux. None of them is signed yet.
 
@@ -184,7 +185,7 @@ tests/run-on-linux.sh
 
 # installs a package on a fresh system and checks that the application starts
 docker run --rm --cap-add IPC_LOCK -v "$PWD:/src" ubuntu:rolling \
-    bash /src/installer/linux/smoke-test.sh /src/artifacts/linux/imagepixel-backup_0.2.1_amd64.deb
+    bash /src/installer/linux/smoke-test.sh /src/artifacts/linux/imagepixel-backup_0.2.2_amd64.deb
 ```
 
 Both packages put the application with the .NET runtime and restic into
