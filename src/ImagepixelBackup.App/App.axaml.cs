@@ -84,6 +84,10 @@ public partial class App : Application
             CreateTrayIcon(desktop);
             Instance?.OnShowRequested(() => Avalonia.Threading.Dispatcher.UIThread.Post(ShowWindow));
 
+            // the setup program is about to replace the files: running backups stop without
+            // asking and start again soon after the next start, as when Windows shuts down
+            Instance?.OnQuitRequested(() => Avalonia.Threading.Dispatcher.UIThread.Post(() => _ = QuitAsync(desktop)));
+
             // macOS: a click on the icon in the Dock brings the window back
             if (TryGetFeature(typeof(IActivatableLifetime)) is IActivatableLifetime activatable)
             {
